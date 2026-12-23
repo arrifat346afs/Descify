@@ -83,6 +83,12 @@ Important limitations:
 - OpenAI controls model availability, rate limits, and remaining allowance. Descify displays connection state but cannot read or estimate remaining quota, and never falls back to API billing.
 - If an allowance is exhausted, the request fails with an explicit plan/rate-limit message.
 
+## Google Antigravity subscriptions
+
+Descify does not use Google Antigravity account entitlements for metadata generation. Antigravity's [FAQ](https://antigravity.google/docs/faq) permits third-party interfaces to its unmodified runtime through [ACP](https://antigravity.google/docs/cli/acp/) or [headless mode](https://antigravity.google/docs/cli/headless/), but prohibits using that runtime as a raw model proxy or inference backend for an external loop. Descify prepares an image and prompt for each file, parses the model's metadata response, and controls retries and sequential or parallel batches itself. We cannot establish that this workflow is a permitted Antigravity agent task, so an Antigravity sign-in or subscription-backed provider is not offered.
+
+To generate metadata with Google models, select **Google** in Settings and use a [Gemini API key from Google AI Studio](https://aistudio.google.com/api-keys). [Gemini API billing and quotas](https://ai.google.dev/gemini-api/docs/pricing) are separate from Google AI subscription entitlements.
+
 ### Prerequisites
 - [Node.js](https://nodejs.org/) (v18+) and [Bun](https://bun.sh/)
 - [Rust](https://www.rust-lang.org/) and Cargo (for Tauri)
@@ -93,6 +99,21 @@ Important limitations:
 > Ghostscript is detected at runtime and is never bundled with the app. Linux: `sudo apt install ghostscript` · macOS: `brew install ghostscript` · Windows: download from [ghostscript.com/releases](https://ghostscript.com/releases/gsdnld.html). Without it, `.ai`/`.eps` files cannot be rasterized for thumbnails or AI analysis.
 
 ### Installation
+
+#### Prebuilt packages
+
+Download installers for Windows, macOS, and Linux (`.AppImage`) from [GitHub Releases](https://github.com/arrifat346afs/Descify/releases).
+
+On Linux, the AppImage is also listed on [Portable Linux Apps](https://portable-linux-apps.github.io/en/app/descify.html) and can be installed and updated with [AM / AppMan](https://github.com/ivan-hc/AM):
+
+```bash
+am -i descify       # system-wide (AM)
+appman -i descify   # per-user, no root (AppMan)
+```
+
+If the install button on Portable Linux Apps does nothing, `am -i descify` does the same thing.
+
+#### Build from source
 
 ```bash
 git clone https://github.com/arrifat346afs/Descify.git
