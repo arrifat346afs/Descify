@@ -6,7 +6,6 @@ export type GenerationProgress = {
     currentIndex: number;
     currentFileName: string;
     totalFiles: number;
-    cancelRequested: boolean;
 };
 
 interface UiState {
@@ -29,7 +28,6 @@ const initialState: UiState = {
         currentIndex: 0,
         currentFileName: '',
         totalFiles: 0,
-        cancelRequested: false,
     },
     hasAttemptedGeneration: false,
     activeLeftTab: 'category',

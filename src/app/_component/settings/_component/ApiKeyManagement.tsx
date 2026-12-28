@@ -49,7 +49,6 @@ const ApiKeyManagement = ({ compact = false, showTitle = true }: ApiKeyManagemen
     gemini: false,
     openrouter: false
   });
-  const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
   const [showSavedIndicator, setShowSavedIndicator] = useState(false);
 
   // Sync local state when context changes
@@ -57,11 +56,13 @@ const ApiKeyManagement = ({ compact = false, showTitle = true }: ApiKeyManagemen
     setLocalApiKeys(api.apiKeys);
   }, [api.apiKeys]);
 
-  // Detect unsaved changes
+  const hasUnsavedChanges = JSON.stringify(localApiKeys) !== JSON.stringify(api.apiKeys);
+
   useEffect(() => {
-    const hasChanges = JSON.stringify(localApiKeys) !== JSON.stringify(api.apiKeys);
-    setHasUnsavedChanges(hasChanges);
-  }, [localApiKeys, api.apiKeys]);
+    if (!showSavedIndicator) return;
+    const timeout = setTimeout(() => setShowSavedIndicator(false), 2000);
+    return () => clearTimeout(timeout);
+  }, [showSavedIndicator]);
 
   const handleApiKeyChange = (provider: Provider, value: string) => {
     setLocalApiKeys(prev => ({ ...prev, [provider]: value }));
@@ -92,9 +93,8 @@ const ApiKeyManagement = ({ compact = false, showTitle = true }: ApiKeyManagemen
 
     if (allPersisted) {
       toast.success('API keys saved successfully!');
-      // Show success indicator
+      // Show success indicator (auto-hidden by its effect)
       setShowSavedIndicator(true);
-      setTimeout(() => setShowSavedIndicator(false), 2000);
     }
   };
 

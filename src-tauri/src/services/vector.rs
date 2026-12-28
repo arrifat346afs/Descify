@@ -161,11 +161,21 @@ fn inspect_vector_file(file_path: &str) -> RenderSpec {
     }
 }
 
+/// Removes a temp file even when Ghostscript fails or unwinds early.
+struct TempFile(PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Render `file_path` with Ghostscript to a temp PNG and return its bytes.
 fn render_to_png(gs: &Path, file_path: &str, dpi: f64, spec: &RenderSpec) -> Option<Vec<u8>> {
     let seq = RENDER_SEQ.fetch_add(1, Ordering::Relaxed);
     let output_path = std::env::temp_dir()
         .join(format!("descify_vector_{}_{}.png", std::process::id(), seq));
+    let _output_guard = TempFile(output_path.clone());
 
     let mut args: Vec<String> = vec![
         "-dSAFER".to_string(),
@@ -204,7 +214,7 @@ fn render_to_png(gs: &Path, file_path: &str, dpi: f64, spec: &RenderSpec) -> Opt
     // .ai files must keep the plain command line. Ghostscript refuses long `-c`
     // arguments ("Command too long"), so the shim is staged as a temp file and
     // passed with `-f`.
-    let shim_path = if spec.needs_ai_shim {
+    let _shim_guard = if spec.needs_ai_shim {
         let path = std::env::temp_dir().join(format!(
             "descify_ai_shim_{}_{}.ps",
             std::process::id(),
@@ -213,7 +223,7 @@ fn render_to_png(gs: &Path, file_path: &str, dpi: f64, spec: &RenderSpec) -> Opt
         if std::fs::write(&path, AI_SHIM).is_ok() {
             args.push("-f".to_string());
             args.push(path.to_string_lossy().into_owned());
-            Some(path)
+            Some(TempFile(path))
         } else {
             eprintln!("⚠️ Could not stage the Illustrator shim for {}", file_path);
             None
@@ -232,21 +242,12 @@ fn render_to_png(gs: &Path, file_path: &str, dpi: f64, spec: &RenderSpec) -> Opt
     let output = match Command::new(gs).args(&args).output() {
         Ok(output) => output,
         Err(error) => {
-            if let Some(path) = &shim_path {
-                let _ = std::fs::remove_file(path);
-            }
-            let _ = std::fs::remove_file(&output_path);
             eprintln!("Failed to run Ghostscript on {}: {}", file_path, error);
             return None;
         }
     };
 
-    if let Some(path) = &shim_path {
-        let _ = std::fs::remove_file(path);
-    }
-
     if !output.status.success() {
-        let _ = std::fs::remove_file(&output_path);
         eprintln!(
             "Ghostscript failed to rasterize {} (exit code {:?}): {}",
             file_path,
@@ -256,9 +257,7 @@ fn render_to_png(gs: &Path, file_path: &str, dpi: f64, spec: &RenderSpec) -> Opt
         return None;
     }
 
-    let data = std::fs::read(&output_path).ok();
-    let _ = std::fs::remove_file(&output_path);
-    data
+    std::fs::read(&output_path).ok()
 }
 
 /// Decode PNG bytes into a `DynamicImage`.

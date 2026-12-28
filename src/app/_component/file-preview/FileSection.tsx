@@ -9,12 +9,55 @@ type FileSectionProps = {
   file: File | null;
 };
 
+type PreviewResult = { file: File; url?: string; failed: boolean };
+
+/**
+ * Loads the bounded display preview for one file/kind. Results are keyed by
+ * File identity, so switching files never pairs a new file with an old
+ * failure flag, and cleanup aborts the in-flight request.
+ */
+function usePreview(
+  file: File | null,
+  filePath: string | undefined,
+  cachedPreviewUrl: string | null,
+  enabled: boolean,
+) {
+  const [result, setResult] = useState<PreviewResult | null>(null);
+
+  useEffect(() => {
+    if (!file || !enabled || cachedPreviewUrl) return;
+
+    let active = true;
+    const controller = new AbortController();
+    generatePreviewImage(file, filePath, controller.signal)
+      .then((url) => {
+        if (!active) return;
+        setResult(url ? { file, url, failed: false } : { file, failed: true });
+      })
+      .catch((error) => {
+        if (!active) return;
+        console.warn(`Preview failed for ${file.name}:`, error);
+        setResult({ file, failed: true });
+      });
+
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [file, filePath, enabled, cachedPreviewUrl]);
+
+  const current = result && result.file === file ? result : null;
+  return {
+    url: cachedPreviewUrl ?? current?.url,
+    failed: current?.failed ?? false,
+  };
+}
+
 export default function FileSection({ file }: FileSectionProps) {
-  const thumbnails = useFileStore((state) => state.thumbnails);
+  const thumbnailState = useFileStore((state) => file ? state.thumbnails.get(file) : undefined);
   const filePath = useFileStore((state) => file ? state.filePaths.get(file) : undefined);
-  const thumbnailItem = thumbnails.find((t) => t.file === file);
-  const lowResUrl = thumbnailItem?.thumbnailUrl;
-  const cachedPreviewUrl = thumbnailItem?.previewUrl ?? null;
+  const lowResUrl = thumbnailState?.status === 'ready' ? thumbnailState.thumbnailUrl : undefined;
+  const cachedPreviewUrl = thumbnailState?.status === 'ready' ? (thumbnailState.previewUrl ?? null) : null;
 
   const [isLoaded, setIsLoaded] = useState(false);
   const isImage = file?.type.startsWith("image/") ?? false;
@@ -25,119 +68,13 @@ export default function FileSection({ file }: FileSectionProps) {
   // Both use the Rust/FFmpeg preview image instead.
   const isVector = file ? isVectorFile(file) : false;
 
-  const [vectorPreview, setVectorPreview] = useState<{ file: File; url: string } | null>(null);
-  const [vectorPreviewFailed, setVectorPreviewFailed] = useState(false);
-  const [videoPreview, setVideoPreview] = useState<{ file: File; url: string } | null>(null);
-  // Track real failures separately from "still loading" — otherwise a video
-  // whose FFmpeg preview is still being generated flashes the error state.
-  const [videoPreviewFailed, setVideoPreviewFailed] = useState(false);
-  const [imagePreview, setImagePreview] = useState<{ file: File; url: string } | null>(null);
-  const [imagePreviewFailed, setImagePreviewFailed] = useState(false);
+  const imagePreview = usePreview(file, filePath, cachedPreviewUrl, isImage);
+  const vectorPreview = usePreview(file, filePath, cachedPreviewUrl, isVector);
+  const videoPreview = usePreview(file, filePath, cachedPreviewUrl, isVideo);
 
   useEffect(() => {
     setIsLoaded(false);
-    if (!file) {
-      return;
-    }
   }, [file]);
-
-  // Generate a bounded display preview for regular images instead of asking
-  // the webview to decode the original full-resolution file. The thumbnail
-  // remains visible while this larger preview is being prepared.
-  useEffect(() => {
-    if (!file || !isImage) {
-      setImagePreview(null);
-      setImagePreviewFailed(false);
-      return;
-    }
-
-    const controller = new AbortController();
-    setImagePreview(cachedPreviewUrl ? { file, url: cachedPreviewUrl } : null);
-    setImagePreviewFailed(false);
-
-    if (cachedPreviewUrl) return () => controller.abort();
-
-    generatePreviewImage(file, filePath, controller.signal)
-      .then((url) => {
-        if (controller.signal.aborted) return;
-        if (url) {
-          setImagePreview({ file, url });
-        } else {
-          setImagePreviewFailed(true);
-        }
-      })
-      .catch((error) => {
-        if (controller.signal.aborted) return;
-        console.warn(`Image preview failed for ${file.name}:`, error);
-        setImagePreviewFailed(true);
-      });
-
-    return () => controller.abort();
-  }, [file, filePath, isImage, cachedPreviewUrl]);
-
-  // Fetch the rasterized preview for vector files.
-  useEffect(() => {
-    if (!file || !isVector) {
-      setVectorPreview(null);
-      setVectorPreviewFailed(false);
-      return;
-    }
-
-    const controller = new AbortController();
-    setVectorPreview(cachedPreviewUrl ? { file, url: cachedPreviewUrl } : null);
-    setVectorPreviewFailed(false);
-
-    if (cachedPreviewUrl) return () => controller.abort();
-
-    generatePreviewImage(file, filePath, controller.signal)
-      .then((url) => {
-        if (controller.signal.aborted) return;
-        if (url) {
-          setVectorPreview({ file, url });
-        } else {
-          setVectorPreviewFailed(true);
-        }
-      })
-      .catch((error) => {
-        if (controller.signal.aborted) return;
-        console.warn(`Vector preview failed for ${file.name}:`, error);
-        setVectorPreviewFailed(true);
-      });
-
-    return () => controller.abort();
-  }, [file, filePath, isVector, cachedPreviewUrl]);
-
-  // Fetch the Rust/FFmpeg preview frame for videos. Videos are empty placeholders
-  // (no bytes in the renderer), so a blob URL can never decode — always show the
-  // FFmpeg preview image for videos, exactly like vector files.
-  useEffect(() => {
-    if (!file || !isVideo) {
-      setVideoPreview(null);
-      setVideoPreviewFailed(false);
-      return;
-    }
-
-    const controller = new AbortController();
-    setVideoPreview(cachedPreviewUrl ? { file, url: cachedPreviewUrl } : null);
-    setVideoPreviewFailed(false);
-    if (cachedPreviewUrl) return () => controller.abort();
-    generatePreviewImage(file, filePath, controller.signal)
-      .then((url) => {
-        if (controller.signal.aborted) return;
-        if (url) {
-          setVideoPreview({ file, url });
-        } else {
-          setVideoPreviewFailed(true);
-        }
-      })
-      .catch((error) => {
-        if (controller.signal.aborted) return;
-        console.warn(`Video preview failed for ${file.name}:`, error);
-        setVideoPreviewFailed(true);
-      });
-
-    return () => controller.abort();
-  }, [file, filePath, isVideo, lowResUrl, cachedPreviewUrl]);
 
   if (!file) {
     return (
@@ -149,9 +86,9 @@ export default function FileSection({ file }: FileSectionProps) {
 
   // Prefer data for the currently selected file before local async state, so
   // a just-switched file never briefly shows the previous file's preview.
-  const imageUrl = cachedPreviewUrl ?? (imagePreview?.file === file ? imagePreview.url : null) ?? lowResUrl;
-  const vectorUrl = cachedPreviewUrl ?? (vectorPreview?.file === file ? vectorPreview.url : null) ?? lowResUrl;
-  const currentVideoPreviewUrl = cachedPreviewUrl ?? (videoPreview?.file === file ? videoPreview.url : null) ?? lowResUrl;
+  const imageUrl = imagePreview.url ?? lowResUrl;
+  const vectorUrl = vectorPreview.url ?? lowResUrl;
+  const currentVideoPreviewUrl = videoPreview.url ?? lowResUrl;
 
   return (
     <div className="w-full h-full relative overflow-hidden">
@@ -174,14 +111,14 @@ export default function FileSection({ file }: FileSectionProps) {
             />
           )}
 
-          {isImage && !imageUrl && !imagePreviewFailed && (
+          {isImage && !imageUrl && !imagePreview.failed && (
             <div className="w-full h-full flex flex-col items-center justify-center gap-2 text-muted-foreground">
               <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary"></div>
               <p className="text-sm">Generating preview…</p>
             </div>
           )}
 
-          {isImage && !imageUrl && imagePreviewFailed && (
+          {isImage && !imageUrl && imagePreview.failed && (
             <div className="w-full h-full flex flex-col items-center justify-center gap-2 text-muted-foreground">
               <ImageOff className="text-6xl" />
               <p className="text-sm">Image preview unavailable</p>
@@ -197,14 +134,14 @@ export default function FileSection({ file }: FileSectionProps) {
             />
           )}
 
-          {isVideo && !currentVideoPreviewUrl && !videoPreviewFailed && (
+          {isVideo && !currentVideoPreviewUrl && !videoPreview.failed && (
             <div className="w-full h-full flex flex-col items-center justify-center gap-2 text-muted-foreground">
               <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary"></div>
               <p className="text-sm">Generating preview…</p>
             </div>
           )}
 
-          {isVideo && !currentVideoPreviewUrl && videoPreviewFailed && (
+          {isVideo && !currentVideoPreviewUrl && videoPreview.failed && (
             <div className="w-full h-full flex flex-col items-center justify-center gap-2 text-muted-foreground">
               <ImageOff className="text-6xl" />
               <p className="text-sm">Video preview unavailable</p>
@@ -227,9 +164,9 @@ export default function FileSection({ file }: FileSectionProps) {
             <div className="w-full h-full flex flex-col items-center justify-center gap-2 text-muted-foreground">
               <ImageOff className="text-6xl" />
               <p className="text-sm">
-                {vectorPreviewFailed ? "Preview unavailable" : "Rasterizing preview…"}
+                {vectorPreview.failed ? "Preview unavailable" : "Rasterizing preview…"}
               </p>
-              {vectorPreviewFailed && (
+              {vectorPreview.failed && (
                 <p className="text-xs max-w-md text-center">
                   Ghostscript may not be installed, or this vector file could not be rasterized.
                 </p>

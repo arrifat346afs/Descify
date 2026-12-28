@@ -157,18 +157,27 @@ fn encode_jpeg(img: &DynamicImage, quality: u8) -> Vec<u8> {
 
 /// Returns the path to a cached thumbnail file if it already exists on disk,
 /// without reading or decoding the file contents (avoids unnecessary I/O).
+/// Missing or empty files are treated as cache misses.
 fn get_cached_thumbnail_path(cache_dir: &Path, cache_key: &str) -> Option<PathBuf> {
     let thumb_path = cache_dir.join(format!("{}.jpg", cache_key));
-    if thumb_path.exists() {
-        Some(thumb_path)
-    } else {
-        None
+    match fs::metadata(&thumb_path) {
+        Ok(meta) if meta.is_file() && meta.len() > 0 && File::open(&thumb_path).is_ok() => {
+            Some(thumb_path)
+        }
+        Ok(_) => {
+            let _ = fs::remove_file(&thumb_path);
+            None
+        }
+        Err(_) => None,
     }
 }
 
 /// Writes `jpeg_data` to the cache directory and returns the resulting path on
 /// success, or `None` if the write failed.  Callers fall back to returning
 /// base64-encoded data when this function returns `None`.
+///
+/// Writes go to a temp file in the same directory and are renamed into place,
+/// so concurrent readers never observe a partially written cache entry.
 fn save_thumbnail_to_cache(
     cache_dir: &PathBuf,
     cache_key: &str,
@@ -178,8 +187,28 @@ fn save_thumbnail_to_cache(
         fs::create_dir_all(cache_dir).ok()?;
     }
     let thumb_path = cache_dir.join(format!("{}.jpg", cache_key));
-    let mut file = File::create(&thumb_path).ok()?;
-    file.write_all(jpeg_data).ok()?;
+    static TMP_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let tmp_path = cache_dir.join(format!(
+        ".{}.{}.{}.tmp",
+        cache_key,
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = File::create(&tmp_path)?;
+        file.write_all(jpeg_data)
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return None;
+    }
+    if fs::rename(&tmp_path, &thumb_path).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        // Another writer may have completed the same key concurrently.
+        if !thumb_path.exists() {
+            return None;
+        }
+    }
     // Amortize directory scans instead of stat-ing thousands of files per image.
     static WRITES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     if WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 128 == 0 {
@@ -197,14 +226,26 @@ fn evict_oldest(cache_dir: &PathBuf) {
     let Ok(entries) = fs::read_dir(cache_dir) else {
         return;
     };
+    // Abandoned temp files from a crashed write are removed once they are old
+    // enough not to belong to an in-flight writer.
+    let stale_cutoff = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(3600));
     let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
         .flatten()
         .filter_map(|entry| {
-            entry
-                .metadata()
-                .ok()
-                .and_then(|meta| meta.modified().ok())
-                .map(|modified| (modified, entry.path()))
+            let path = entry.path();
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
+            let modified = entry.metadata().ok()?.modified().ok()?;
+            if ext == "tmp" {
+                if stale_cutoff.map_or(false, |cutoff| modified < cutoff) {
+                    let _ = fs::remove_file(&path);
+                }
+                return None;
+            }
+            if ext != "jpg" {
+                return None;
+            }
+            Some((modified, path))
         })
         .collect();
     if files.len() <= MAX_CACHE_FILES {
@@ -798,6 +839,21 @@ mod tests {
         assert_eq!(image::load_from_memory(&jpeg).unwrap().dimensions(), (2560, 1280));
         let portrait = DynamicImage::new_rgb8(100, 200);
         assert_eq!(resize_preview(&portrait, 2560).dimensions(), (100, 200));
+    }
+
+    #[test]
+    fn cache_write_is_atomic_and_ignores_empty_entries() {
+        let dir = std::env::temp_dir().join(format!("descify_cache_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let saved = save_thumbnail_to_cache(&dir, "key", b"jpeg-bytes").unwrap();
+        assert_eq!(fs::read(&saved).unwrap(), b"jpeg-bytes");
+        assert_eq!(get_cached_thumbnail_path(&dir, "key"), Some(saved));
+        assert_eq!(get_cached_thumbnail_path(&dir, "missing"), None);
+        fs::write(dir.join("empty.jpg"), b"").unwrap();
+        assert_eq!(get_cached_thumbnail_path(&dir, "empty"), None);
+        assert!(!dir.join("empty.jpg").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

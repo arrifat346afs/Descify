@@ -82,7 +82,8 @@ export async function generateVideoThumbnailRust(filePath: string, size: number 
   if (signal?.aborted) return null;
 
   const cacheKey = `video_${filePath}_${size}`;
-  if (thumbnailCache.has(cacheKey)) return thumbnailCache.get(cacheKey) ?? null;
+  const cached = thumbnailCache.get(cacheKey);
+  if (cached) return cached;
 
   try {
     if (signal?.aborted) return null;
@@ -98,12 +99,11 @@ export async function generateVideoThumbnailRust(filePath: string, size: number 
     // http:// dev server where asset:// is blocked by WebKit). Falls back to
     // asset:// / inline base64 only when the fs read fails.
     const thumbnail = await resolveImageUrlAsync(result.thumbnail_base64, result.cache_path);
-    thumbnailCache.set(cacheKey, thumbnail);
+    if (thumbnail) thumbnailCache.set(cacheKey, thumbnail);
     return thumbnail;
   } catch (error) {
     if (error instanceof Error && error.name === 'AbortError') return null;
     console.warn('Video thumbnail generation failed:', error);
-    thumbnailCache.set(cacheKey, null);
     return null;
   }
 }
@@ -112,7 +112,8 @@ export async function generateVideoPreviewRust(filePath: string, size: number = 
   if (signal?.aborted) return null;
 
   const cacheKey = `video_preview_${filePath}_${size}`;
-  if (thumbnailCache.has(cacheKey)) return thumbnailCache.get(cacheKey) ?? null;
+  const cached = thumbnailCache.get(cacheKey);
+  if (cached) return cached;
 
   try {
     if (signal?.aborted) return null;
@@ -125,19 +126,19 @@ export async function generateVideoPreviewRust(filePath: string, size: number = 
     if (signal?.aborted) return null;
 
     const preview = await resolveImageUrlAsync(result.preview_base64, result.cache_path);
-    thumbnailCache.set(cacheKey, preview);
+    if (preview) thumbnailCache.set(cacheKey, preview);
     return preview;
   } catch (error) {
     if (error instanceof Error && error.name === 'AbortError') return null;
     console.warn('Video preview generation failed:', error);
-    thumbnailCache.set(cacheKey, null);
     return null;
   }
 }
 
 export async function generateThumbnailRust(filePath: string, size: number = 150): Promise<string | null> {
   const cacheKey = getCacheKey(filePath, size);
-  if (thumbnailCache.has(cacheKey)) return thumbnailCache.get(cacheKey) ?? null;
+  const cached = thumbnailCache.get(cacheKey);
+  if (cached) return cached;
 
   try {
     const result = await invokeShared<GeneratedThumbnailResult>('generate_thumbnail_command', {
@@ -146,11 +147,10 @@ export async function generateThumbnailRust(filePath: string, size: number = 150
     });
 
     const thumbnail = await resolveImageUrlAsync(result.thumbnail_base64, result.cache_path);
-    thumbnailCache.set(cacheKey, thumbnail);
+    if (thumbnail) thumbnailCache.set(cacheKey, thumbnail);
     return thumbnail;
   } catch (error) {
     console.warn('Thumbnail generation failed:', error);
-    thumbnailCache.set(cacheKey, null);
     return null;
   }
 }

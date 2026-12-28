@@ -3,18 +3,13 @@ import { AspectRatio } from "@/components/ui/aspect-ratio";
 import { Trash2, FileEdit, RefreshCw, ImageOff } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-
-interface ThumbnailInfo {
-  thumbnailUrl: string;
-}
+import type { ThumbnailStatus } from "@/store/fileStore";
 
 interface ThumbnailItemProps {
   file: File;
-  thumbnail: ThumbnailInfo | undefined;
-  isGenerating: boolean;
-  isQueued?: boolean;
-  /** Thumbnail generation already failed for this file — show an explicit state. */
-  hasFailed: boolean;
+  /** Absent for files outside the thumbnail pipeline. */
+  status?: ThumbnailStatus;
+  thumbnailUrl?: string;
   isSelected: boolean;
   hasMetadata: boolean;
   hasAttemptedGeneration: boolean;
@@ -30,10 +25,8 @@ interface ThumbnailItemProps {
 // Memoized thumbnail item to prevent unnecessary re-renders
 export const ThumbnailItem = memo(({
   file,
-  thumbnail,
-  isGenerating,
-  isQueued,
-  hasFailed,
+  status,
+  thumbnailUrl,
   isSelected,
   hasMetadata,
   hasAttemptedGeneration,
@@ -68,28 +61,28 @@ export const ThumbnailItem = memo(({
       className={`${borderClass} hover:border-2 hover:border-primary rounded-md overflow-hidden cursor-pointer transition-all duration-200  shrink-0 relative group w-[clamp(8rem,20vw,28rem)] `}
     >
       <AspectRatio ratio={14 / 9}>
-        {thumbnail ? (
+        {status === 'ready' && thumbnailUrl ? (
           <img
-            src={thumbnail.thumbnailUrl}
+            src={thumbnailUrl}
             alt={file.name}
             className="w-full object-fill"
             loading="lazy"
           />
-        ) : isGenerating ? (
+        ) : status === 'generating' ? (
           <div className="w-full h-full flex items-center justify-center bg-muted">
             <div className="flex flex-col items-center gap-2">
               <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary"></div>
               <p className="text-xs text-muted-foreground">Generating...</p>
             </div>
           </div>
-        ) : isQueued ? (
+        ) : status === 'queued' ? (
           <div className="w-full h-full flex items-center justify-center bg-muted">
             <div className="flex flex-col items-center gap-2">
               <div className="rounded-full h-8 w-8 border-2 border-dashed border-muted-foreground/40 animate-pulse"></div>
               <p className="text-xs text-muted-foreground">Queued...</p>
             </div>
           </div>
-        ) : hasFailed ? (
+        ) : status === 'failed' ? (
           // Generation failed (e.g. Ghostscript missing, unsupported vector
           // file) — show an explicit state instead of an endless spinner.
           <div
@@ -180,10 +173,8 @@ export const ThumbnailItem = memo(({
   // Custom comparison for memo to prevent unnecessary re-renders
   return (
     prevProps.file === nextProps.file &&
-    prevProps.thumbnail === nextProps.thumbnail &&
-    prevProps.isGenerating === nextProps.isGenerating &&
-    prevProps.isQueued === nextProps.isQueued &&
-    prevProps.hasFailed === nextProps.hasFailed &&
+    prevProps.status === nextProps.status &&
+    prevProps.thumbnailUrl === nextProps.thumbnailUrl &&
     prevProps.isSelected === nextProps.isSelected &&
     prevProps.hasMetadata === nextProps.hasMetadata &&
     prevProps.hasAttemptedGeneration === nextProps.hasAttemptedGeneration &&

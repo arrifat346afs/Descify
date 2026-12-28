@@ -53,9 +53,9 @@ export class LRUCache<K, V> {
 export const THUMBNAIL_CACHE_CAPACITY = 2000;
 
 /**
- * Stores `asset://` URLs (or null for failures).  Values are short strings
- * (~80 bytes each) so even the full 2 000-entry cap uses < 200 KB.
- * Canvas-generated fallback data-URLs are also stored here; they are larger
- * but the LRU eviction keeps total size bounded.
+ * Stores successful thumbnail/preview URLs only — failures are not cached, so
+ * a retry can succeed. Values are short strings (~80 bytes each) so even the
+ * full 2 000-entry cap uses < 200 KB. Canvas-generated fallback data-URLs are
+ * also stored here; they are larger but the LRU eviction keeps total size bounded.
  */
-export const thumbnailCache = new LRUCache<string, string | null>(THUMBNAIL_CACHE_CAPACITY);
+export const thumbnailCache = new LRUCache<string, string>(THUMBNAIL_CACHE_CAPACITY);

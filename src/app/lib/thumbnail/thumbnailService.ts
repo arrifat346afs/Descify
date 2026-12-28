@@ -85,7 +85,8 @@ export async function generatePreviewImage(file: File, filePath?: string, signal
     if (preview) return preview;
   } else if (filePath && isVectorFile(file)) {
     const cacheKey = `preview_${filePath}_${PREVIEW_CONFIG.MAX_SIZE}`;
-    if (thumbnailCache.has(cacheKey)) return thumbnailCache.get(cacheKey) ?? '';
+    const cached = thumbnailCache.get(cacheKey);
+    if (cached) return cached;
 
     const result = await invoke<GeneratedPreviewResult>('generate_preview_command', {
       filePath,

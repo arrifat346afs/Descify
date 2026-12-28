@@ -13,6 +13,8 @@ import { useState } from "react";
 import { Loader2, Save } from "lucide-react";
 import { toast } from "sonner";
 import { CategorySection } from "../category/CategorySection";
+import { useUiStore, setGenerationProgress } from '@/store/uiStore';
+import { beginGeneration, endGeneration, isGenerationActive } from '@/app/lib/generation/generationControl';
 
 export const MetadataSection = () => {
   // State (reactive zustand selectors)
@@ -24,14 +26,18 @@ export const MetadataSection = () => {
   const activeTemplateId = useTemplateStore((state) => state.activeTemplateId);
   const userTemplates = useTemplateStore((state) => state.userTemplates);
   const editedDefaultTemplates = useTemplateStore((state) => state.editedDefaultTemplates);
-  const [isGenerating, setIsGenerating] = useState(false);
+  const isGenerating = useUiStore((state) => state.generationProgress.isGenerating);
   const [isSaving, setIsSaving] = useState(false);
 
   const handleGenerate = async () => {
+    if (isGenerationActive()) {
+      alert("Already generating metadata...");
+      return;
+    }
     if (!selectedFile) return;
 
-    const thumbnailItem = thumbnails.find(t => t.file === selectedFile);
-    if (!thumbnailItem) {
+    const thumbnailState = thumbnails.get(selectedFile);
+    if (thumbnailState?.status !== "ready") {
       alert("Thumbnail not ready yet. Please wait.");
       return;
     }
@@ -71,7 +77,13 @@ export const MetadataSection = () => {
       }
     }
 
-    setIsGenerating(true);
+    const run = beginGeneration();
+    if (!run) {
+      alert("Already generating metadata...");
+      return;
+    }
+
+    setGenerationProgress({ isGenerating: true });
     try {
       const filePath = getFilePath(selectedFile);
       const result = await generateMetadata({
@@ -84,6 +96,7 @@ export const MetadataSection = () => {
         useLocalModel,
         localModelName,
         localApiUrl: api.localApiUrl,
+        signal: run.signal,
         limits: {
           titleLimit: metadataLimits.titleLimit,
           descriptionLimit: metadataLimits.descriptionLimit,
@@ -99,16 +112,21 @@ export const MetadataSection = () => {
         },
       });
 
+      if (run.signal.aborted) return;
+
       updateFileMetadata(selectedFile, {
         title: result.title,
         description: result.description,
         keywords: result.keywords,
       });
     } catch (error) {
-      console.error("Failed to generate metadata:", error);
-      alert("Failed to generate metadata. Check console for details.");
+      if (!run.signal.aborted) {
+        console.error("Failed to generate metadata:", error);
+        alert("Failed to generate metadata. Check console for details.");
+      }
     } finally {
-      setIsGenerating(false);
+      setGenerationProgress({ isGenerating: false });
+      endGeneration(run);
     }
   };
 

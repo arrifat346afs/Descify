@@ -44,6 +44,31 @@ export const useMetadataStore = create<MetadataState>()(immer(() => initialState
 // Each action is a standalone function that explicitly updates the store,
 // so components can import them directly (stable references, no hooks).
 
+export function prefillFileMetadata(file: File, metadata: Partial<GeneratedMetadata>) {
+    useMetadataStore.setState((state) => {
+        const existing = state.generatedMetadata.find((m) => m.file === file);
+        if (!existing) {
+            state.generatedMetadata.push({
+                file,
+                metadata: {
+                    title: metadata.title || '',
+                    description: metadata.description || '',
+                    keywords: metadata.keywords || '',
+                },
+                categories: { ...state.defaultCategories },
+            });
+            return;
+        }
+        // Only fill empty fields: a late async EXIF read must never overwrite
+        // metadata that was generated or edited in the meantime.
+        existing.metadata = {
+            title: existing.metadata.title || metadata.title || '',
+            description: existing.metadata.description || metadata.description || '',
+            keywords: existing.metadata.keywords || metadata.keywords || '',
+        };
+    });
+}
+
 export function updateFileMetadata(file: File, metadata: Partial<GeneratedMetadata>) {
     useMetadataStore.setState((state) => {
         const index = state.generatedMetadata.findIndex((m) => m.file === file);

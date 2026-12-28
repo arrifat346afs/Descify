@@ -7,13 +7,15 @@ import {
   getFilePath,
   addThumbnail,
   markThumbnailFailed,
+  markThumbnailGenerating,
 } from "@/store/fileStore";
-import { useUiStore, setHasAttemptedGeneration } from "@/store/uiStore";
+import { useUiStore, setHasAttemptedGeneration, setGenerationProgress } from "@/store/uiStore";
 import { useConfigStore } from "@/store/configStore";
 import { useTemplateStore } from "@/store/templateStore";
 import {
   useMetadataStore,
   updateFileMetadata as setMetadata,
+  prefillFileMetadata,
   getCustomInstruction,
 } from "@/store/metadataStore";
 import { Upload, ImageOff } from "lucide-react";
@@ -30,6 +32,7 @@ import {
 import { ThumbnailItem } from "./ThumbnailItem";
 import { useAutoScroll, useKeyboardAutoScroll, useDragAndDrop, useVirtualization, useKeyboardNavigation } from "./hooks";
 import { PriorityTaskQueue } from "@/app/lib/thumbnail/thumbnailQueue";
+import { beginGeneration, endGeneration, isGenerationActive } from "@/app/lib/generation/generationControl";
 
 type ThumbnailSectionProps = {
   onSelectFile: (file: File) => void;
@@ -39,9 +42,7 @@ const ThumbnailSection = ({ onSelectFile }: ThumbnailSectionProps) => {
   // State (reactive zustand selectors)
   const files = useFileStore((state) => state.files);
   const thumbnails = useFileStore((state) => state.thumbnails);
-  const failedThumbnails = useFileStore((state) => state.failedThumbnails);
   const selectedFile = useFileStore((state) => state.selectedFile);
-  const isGeneratingThumbnails = useFileStore((state) => state.isGeneratingThumbnails);
   const hasAttemptedGeneration = useUiStore((state) => state.hasAttemptedGeneration);
   const activeTab = useUiStore((state) => state.activeLeftTab);
   const api = useConfigStore((state) => state.api);
@@ -66,7 +67,6 @@ const ThumbnailSection = ({ onSelectFile }: ThumbnailSectionProps) => {
   // Dedicated shared queues for thumbnails and EXIF (bounded to 4 concurrent workers)
   const thumbnailQueue = useMemo(() => new PriorityTaskQueue<File>(4), []);
   const exifQueue = useMemo(() => new PriorityTaskQueue<File>(4), []);
-  const [generatingFileNames, setGeneratingFileNames] = useState<Set<string>>(new Set());
   const visibleFilesRef = useRef<Set<File>>(new Set());
 
   // Setup drag and drop
@@ -79,11 +79,13 @@ const ThumbnailSection = ({ onSelectFile }: ThumbnailSectionProps) => {
 
       const filePath = getFilePath(file);
 
+      // Claim the file before the auto-generation effect runs so the two
+      // pipelines never generate the same thumbnail twice.
+      markThumbnailGenerating(file);
       thumbnailQueue.add({
         item: file,
         getPriority: () => (visibleFilesRef.current.has(file) ? 1000 : 0),
         run: async () => {
-          setGeneratingFileNames((prev) => new Set(prev).add(file.name));
           try {
             let thumbnailUrl: string | null = null;
             if (file.type.startsWith('video/')) {
@@ -112,12 +114,6 @@ const ThumbnailSection = ({ onSelectFile }: ThumbnailSectionProps) => {
           } catch (error) {
             console.warn(`Thumbnail generation failed for ${file.name}:`, error);
             markThumbnailFailed(file);
-          } finally {
-            setGeneratingFileNames((prev) => {
-              const next = new Set(prev);
-              next.delete(file.name);
-              return next;
-            });
           }
         },
       });
@@ -146,7 +142,7 @@ const ThumbnailSection = ({ onSelectFile }: ThumbnailSectionProps) => {
 
             if (shouldPrefillFromExif(file, exifData)) {
               console.log(`✅ Found embedded metadata for ${file.name} - Title: ${exifData.title ? 'yes' : 'no'}, Description: ${exifData.description ? 'yes' : 'no'}, Keywords: ${exifData.keywords ? 'yes' : 'no'}`);
-              setMetadata(file, {
+              prefillFileMetadata(file, {
                 title: exifData.title || '',
                 description: exifData.description || '',
                 keywords: exifData.keywords || ''
@@ -159,7 +155,7 @@ const ThumbnailSection = ({ onSelectFile }: ThumbnailSectionProps) => {
           }
         },
       });
-    }, [exifQueue, setMetadata]),
+    }, [exifQueue, prefillFileMetadata]),
   });
 
   // Setup virtualization
@@ -204,16 +200,6 @@ const ThumbnailSection = ({ onSelectFile }: ThumbnailSectionProps) => {
     updateVisibleRangeForSelection();
   }, [selectedFile, updateVisibleRangeForSelection]);
 
-  // Create lookup maps for O(1) access - use file name as key for stable lookup
-  const thumbnailMap = useMemo(() => {
-    const map = new Map<string, { thumbnailUrl: string }>();
-    thumbnails.forEach(t => map.set(t.file.name, t));
-    return map;
-  }, [thumbnails]);
-
-  // Files whose thumbnail generation already failed (rendered as "unavailable")
-  const failedThumbnailSet = useMemo(() => new Set(failedThumbnails), [failedThumbnails]);
-
   // Files that actually have metadata — all three fields required, so an
   // auto-generated ExifTool Title alone (typical for .ai) does not count.
   const metadataMap = useMemo(() => {
@@ -241,8 +227,13 @@ const ThumbnailSection = ({ onSelectFile }: ThumbnailSectionProps) => {
 
   // Regenerate metadata handler
   const handleRegenerate = useCallback(async (file: File) => {
-    const thumbnailItem = thumbnails.find(t => t.file === file);
-    if (!thumbnailItem) {
+    if (isGenerationActive()) {
+      alert("Already generating metadata...");
+      return;
+    }
+
+    const thumbnailState = thumbnails.get(file);
+    if (thumbnailState?.status !== "ready") {
       alert("Thumbnail not ready yet. Please wait.");
       return;
     }
@@ -273,7 +264,14 @@ const ThumbnailSection = ({ onSelectFile }: ThumbnailSectionProps) => {
       }
     }
 
+    const run = beginGeneration();
+    if (!run) {
+      alert("Already generating metadata...");
+      return;
+    }
+
     setRegeneratingFile(file);
+    setGenerationProgress({ isGenerating: true });
     try {
       const filePath = getFilePath(file);
       const result = await generateMetadata({
@@ -286,6 +284,7 @@ const ThumbnailSection = ({ onSelectFile }: ThumbnailSectionProps) => {
         useLocalModel: api.useLocalModel,
         localModelName: api.localModelName,
         localApiUrl: api.localApiUrl,
+        signal: run.signal,
         limits: {
           titleLimit: metadataLimits.titleLimit,
           descriptionLimit: metadataLimits.descriptionLimit,
@@ -300,6 +299,8 @@ const ThumbnailSection = ({ onSelectFile }: ThumbnailSectionProps) => {
           descriptionAvoidWords: metadataOptions.descriptionAvoidWords,
         },
       });
+
+      if (run.signal.aborted) return;
 
       setMetadata(file, {
         title: result.title,
@@ -334,10 +335,14 @@ const ThumbnailSection = ({ onSelectFile }: ThumbnailSectionProps) => {
         }
       }
     } catch (error) {
-      console.error("Failed to generate metadata:", error);
-      alert("Failed to generate metadata. Check console for details.");
+      if (!run.signal.aborted) {
+        console.error("Failed to generate metadata:", error);
+        alert("Failed to generate metadata. Check console for details.");
+      }
     } finally {
       setRegeneratingFile(null);
+      setGenerationProgress({ isGenerating: false });
+      endGeneration(run);
     }
   }, [thumbnails, api, metadataLimits, metadataOptions, embedSettings, activeTemplateId, userTemplates, editedDefaultTemplates]);
 
@@ -347,11 +352,6 @@ const ThumbnailSection = ({ onSelectFile }: ThumbnailSectionProps) => {
   }, [onSelectFile]);
 
   const handleDeleteFile = useCallback((file: File) => {
-    setGeneratingFileNames((prev) => {
-      const next = new Set(prev);
-      next.delete(file.name);
-      return next;
-    });
     removeFile(file);
   }, [removeFile]);
 
@@ -372,11 +372,11 @@ const ThumbnailSection = ({ onSelectFile }: ThumbnailSectionProps) => {
 
   // Development logging (throttled)
   if (import.meta.env.DEV && files?.length !== undefined) {
-    const logKey = `thumb_${files?.length}_${thumbnails?.length}`;
+    const logKey = `thumb_${files?.length}_${thumbnails?.size}`;
     const windowWithLog = window as unknown as { __lastThumbLog?: string };
     if (windowWithLog.__lastThumbLog !== logKey) {
       windowWithLog.__lastThumbLog = logKey;
-      console.log(`ThumbnailSection - files: ${files?.length}, thumbnails: ${thumbnails?.length}`);
+      console.log(`ThumbnailSection - files: ${files?.length}, thumbnails: ${thumbnails?.size}`);
     }
   }
 
@@ -421,10 +421,7 @@ const ThumbnailSection = ({ onSelectFile }: ThumbnailSectionProps) => {
               }`}
             >
               {filesToRender.map(({ file, index }) => {
-                const thumbnail = thumbnailMap.get(file.name);
-                const hasFailed = failedThumbnailSet.has(file);
-                const isGenerating = generatingFileNames.has(file.name);
-                const isQueued = !thumbnail && !hasFailed && !isGenerating;
+                const thumbnailState = thumbnails.get(file);
                 const hasMetadata = metadataMap.has(file.name);
                 const isSelected = selectedFile === file;
                 const hasCustomInstruction = customInstructionFiles.has(file);
@@ -434,10 +431,8 @@ const ThumbnailSection = ({ onSelectFile }: ThumbnailSectionProps) => {
                   <ThumbnailItem
                     key={`${file.name}-${index}`}
                     file={file}
-                    thumbnail={thumbnail}
-                    isGenerating={isGenerating}
-                    isQueued={isQueued}
-                    hasFailed={hasFailed}
+                    status={thumbnailState?.status}
+                    thumbnailUrl={thumbnailState?.thumbnailUrl}
                     isSelected={isSelected}
                     hasMetadata={hasMetadata}
                     hasAttemptedGeneration={hasAttemptedGeneration}
@@ -469,9 +464,12 @@ const ThumbnailSection = ({ onSelectFile }: ThumbnailSectionProps) => {
       )}
 
       {/* Progress indicator for large batches */}
-      {files && files.length > 50 && isGeneratingThumbnails && (
+      {files && files.length > 50 && files.some((file) => {
+        const status = thumbnails.get(file)?.status;
+        return status === 'queued' || status === 'generating';
+      }) && (
         <div className="absolute bottom-2 right-2 bg-gray-800/90 text-white text-xs px-3 py-1 rounded-full">
-          Generating thumbnails: {thumbnails.length}/{files.length}
+          Generating thumbnails: {files.filter((file) => thumbnails.get(file)?.status === 'ready').length}/{files.length}
         </div>
       )}
 

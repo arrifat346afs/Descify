@@ -7,7 +7,7 @@ import { readExifMetadata } from "@/app/lib/tauri/tauri-commands";
 import { shouldPrefillFromExif } from "@/app/lib/metadata/metadataStatus";
 import { setFiles, addFiles, setFilePath } from "@/store/fileStore";
 import { setHasAttemptedGeneration } from "@/store/uiStore";
-import { updateFileMetadata } from "@/store/metadataStore";
+import { prefillFileMetadata } from "@/store/metadataStore";
 import { fileFromPath } from "../../thumbnail/utils";
 import { VIDEO_EXTENSIONS } from "@/app/lib/thumbnail/mediaTypes";
 
@@ -72,7 +72,7 @@ const UploadButtonComponent = ({ }: UploadButtonProps) => {
           // Vectors (.ai/.eps) only carry an auto-generated Title, which
           // shouldPrefillFromExif rejects in favour of real content.
           if (shouldPrefillFromExif(file, exifData)) {
-            updateFileMetadata(file, {
+            prefillFileMetadata(file, {
               title: exifData.title || '',
               description: exifData.description || '',
               keywords: exifData.keywords || ''
@@ -100,7 +100,7 @@ const UploadButtonComponent = ({ }: UploadButtonProps) => {
       
       readExifMetadata(path).then(exifData => {
         if (shouldPrefillFromExif(file, exifData)) {
-          updateFileMetadata(file, {
+          prefillFileMetadata(file, {
             title: exifData.title || '',
             description: exifData.description || '',
             keywords: exifData.keywords || ''

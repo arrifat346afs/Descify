@@ -1,5 +1,15 @@
 import { create } from 'zustand';
 import { immer } from 'zustand/middleware/immer';
+import { isThumbnailableFile } from '@/app/lib/thumbnail/mediaTypes';
+
+export type ThumbnailStatus = 'queued' | 'generating' | 'ready' | 'failed';
+
+/** Authoritative per-file thumbnail state, keyed by File identity. */
+export type ThumbnailState = {
+    status: ThumbnailStatus;
+    thumbnailUrl?: string;
+    previewUrl?: string | null;
+};
 
 export type ThumbnailData = {
     file: File;
@@ -10,26 +20,19 @@ export type ThumbnailData = {
 interface FileState {
     files: File[];
     filePaths: Map<File, string>;
-    thumbnails: ThumbnailData[];
-    /** File objects whose thumbnail generation failed — shown as "unavailable" instead of an endless spinner */
-    failedThumbnails: File[];
-    isGeneratingThumbnails: boolean;
-    pendingThumbnailCount: number;
+    thumbnails: Map<File, ThumbnailState>;
     selectedFile: File | null;
 }
 
 const initialState: FileState = {
     files: [],
     filePaths: new Map(),
-    thumbnails: [],
-    failedThumbnails: [],
-    isGeneratingThumbnails: false,
-    pendingThumbnailCount: 0,
+    thumbnails: new Map(),
     selectedFile: null,
 };
 
 /**
- * Uploaded files, file paths (Map), and thumbnails (was `fileSlice` in Redux).
+ * Uploaded files, file paths (Map), and per-file thumbnail state (was `fileSlice` in Redux).
  * Not persisted — unlike Redux, Zustand has no serializability middleware, so
  * `File` objects and `Map`s can live here directly. Requires immer's
  * `enableMapSet()` (called in `src/store/init.ts`) for Map drafts.
@@ -42,23 +45,42 @@ export const useFileStore = create<FileState>()(immer(() => initialState));
 // Each action is a standalone function that explicitly updates the store,
 // so components can import them directly (stable references, no hooks).
 
+function queueIfThumbnailable(state: FileState, file: File) {
+    if (!state.thumbnails.has(file) && isThumbnailableFile(file)) {
+        state.thumbnails.set(file, { status: 'queued' });
+    }
+}
+
 export function setFiles(files: File[]) {
     useFileStore.setState((state) => {
         state.files = files;
+        // Prune thumbnails for removed files and queue new ones.
+        const next = new Map<File, ThumbnailState>();
+        files.forEach((file) => {
+            const existing = state.thumbnails.get(file);
+            if (existing) {
+                next.set(file, existing);
+            } else if (isThumbnailableFile(file)) {
+                next.set(file, { status: 'queued' });
+            }
+        });
+        state.thumbnails = next;
     });
 }
 
 export function addFiles(files: File[]) {
     useFileStore.setState((state) => {
-        state.files.push(...files);
+        files.forEach((file) => {
+            state.files.push(file);
+            queueIfThumbnailable(state, file);
+        });
     });
 }
 
 export function removeFile(file: File) {
     useFileStore.setState((state) => {
         state.files = state.files.filter((f) => f !== file);
-        state.thumbnails = state.thumbnails.filter((t) => t.file !== file);
-        state.failedThumbnails = state.failedThumbnails.filter((f) => f !== file);
+        state.thumbnails.delete(file);
         state.filePaths.delete(file);
         if (state.selectedFile === file) {
             state.selectedFile = null;
@@ -72,16 +94,24 @@ export function setFilePath(file: File, path: string) {
     });
 }
 
+/** Marks a file's thumbnail as ready. Ignored if the file was removed meanwhile. */
 export function addThumbnail(thumbnail: ThumbnailData) {
     useFileStore.setState((state) => {
-        // Check if exists
-        const index = state.thumbnails.findIndex((t) => t.file === thumbnail.file);
-        if (index !== -1) {
-            state.thumbnails[index] = thumbnail;
-        } else {
-            state.thumbnails.push(thumbnail);
-        }
-        state.failedThumbnails = state.failedThumbnails.filter((f) => f !== thumbnail.file);
+        if (!state.files.includes(thumbnail.file)) return;
+        state.thumbnails.set(thumbnail.file, {
+            status: 'ready',
+            thumbnailUrl: thumbnail.thumbnailUrl,
+            previewUrl: thumbnail.previewUrl ?? null,
+        });
+    });
+}
+
+export function markThumbnailGenerating(file: File) {
+    useFileStore.setState((state) => {
+        if (!state.files.includes(file)) return;
+        const existing = state.thumbnails.get(file);
+        if (existing?.status === 'ready') return;
+        state.thumbnails.set(file, { ...existing, status: 'generating' });
     });
 }
 
@@ -91,46 +121,35 @@ export function addThumbnail(thumbnail: ThumbnailData) {
  */
 export function markThumbnailFailed(file: File) {
     useFileStore.setState((state) => {
-        if (!state.failedThumbnails.includes(file)) {
-            state.failedThumbnails.push(file);
-        }
+        if (!state.files.includes(file)) return;
+        const existing = state.thumbnails.get(file);
+        if (existing?.status === 'ready') return;
+        state.thumbnails.set(file, { status: 'failed' });
     });
 }
 
-export function setIsGeneratingThumbnails(generating: boolean) {
+/**
+ * Atomically transitions all `queued` thumbnailable files to `generating`
+ * and returns them, so competing generators (auto-batch vs. drag/drop queue)
+ * never pick up the same file twice.
+ */
+export function claimQueuedThumbnails(): File[] {
+    const claimed: File[] = [];
     useFileStore.setState((state) => {
-        state.isGeneratingThumbnails = generating;
+        for (const file of state.files) {
+            const existing = state.thumbnails.get(file);
+            if (existing?.status === 'queued' && isThumbnailableFile(file)) {
+                state.thumbnails.set(file, { ...existing, status: 'generating' });
+                claimed.push(file);
+            }
+        }
     });
+    return claimed;
 }
 
 export function setSelectedFile(file: File | null) {
     useFileStore.setState((state) => {
         state.selectedFile = file;
-    });
-}
-
-// Bulk action for efficient batch updates - O(N) instead of O(N²)
-export function upsertThumbnails(items: ThumbnailData[]) {
-    useFileStore.setState((state) => {
-        if (items.length === 0) return;
-
-        // Build index map for O(1) lookups
-        const fileToIndex = new Map<File, number>();
-        state.thumbnails.forEach((t, i) => fileToIndex.set(t.file, i));
-
-        items.forEach((item) => {
-            const existingIndex = fileToIndex.get(item.file);
-            if (existingIndex !== undefined) {
-                state.thumbnails[existingIndex] = item;
-            } else {
-                state.thumbnails.push(item);
-                fileToIndex.set(item.file, state.thumbnails.length - 1);
-            }
-        });
-
-        // A generated thumbnail clears any earlier failure record for that file.
-        const succeeded = new Set(items.map((item) => item.file));
-        state.failedThumbnails = state.failedThumbnails.filter((f) => !succeeded.has(f));
     });
 }
 

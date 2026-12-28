@@ -27,7 +27,10 @@ const GenerateButtonComponent = () => {
   // State (reactive zustand selectors)
   const files = useFileStore((state) => state.files);
   const thumbnails = useFileStore((state) => state.thumbnails);
-  const isGeneratingThumbnails = useFileStore((state) => state.isGeneratingThumbnails);
+  const isGeneratingThumbnails = files.some((file) => {
+    const status = thumbnails.get(file)?.status;
+    return status === 'queued' || status === 'generating';
+  });
   const api = useConfigStore((state) => state.api);
   const metadataLimits = useConfigStore((state) => state.metadataLimits);
   const metadataOptions = useConfigStore((state) => state.metadataOptions);
@@ -45,8 +48,6 @@ const GenerateButtonComponent = () => {
     undefined,
     editedDefaultTemplates
   );
-  const lastAutoSelectedIndexRef = useRef(-1);
-  const cancelRequestedRef = useRef(false);
   const pendingSelectionRef = useRef<File | null>(null);
   const selectionTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isGenerating = generationProgress.isGenerating;
@@ -77,25 +78,15 @@ const GenerateButtonComponent = () => {
     }, 10);
   };
 
-  // Reset auto-selection tracking and cancel flag when generation stops
+  // Clean up pending selection when generation stops
   useEffect(() => {
     if (!isGenerating) {
-      lastAutoSelectedIndexRef.current = -1;
-      cancelRequestedRef.current = false;
-      // Clean up pending selection on generation stop
       if (selectionTimeoutRef.current) {
         clearTimeout(selectionTimeoutRef.current);
         selectionTimeoutRef.current = null;
       }
     }
   }, [isGenerating]);
-
-  // Sync the ref with state when cancelRequested changes
-  useEffect(() => {
-    if (generationProgress.cancelRequested) {
-      cancelRequestedRef.current = true;
-    }
-  }, [generationProgress.cancelRequested]);
 
   // Process a single item with all logic (metadata generation, embedding, etc.)
   const processSingleItem = async (item: any, index: number, total: number, provider: any, model: string | undefined, apiKey: string, useLocalModel: boolean, localModelName: string | undefined, localApiUrl: string | undefined, signal?: AbortSignal) => {
@@ -145,6 +136,9 @@ const GenerateButtonComponent = () => {
       });
 
       // Store metadata for this specific file
+      if (signal?.aborted) {
+        return { success: false, error: new Error(CANCELLED_MESSAGE) };
+      }
       console.log(`📝 Setting metadata for file at index ${index}:`, item.file.name);
       updateFileMetadata(item.file, {
         title: result.title,
@@ -213,7 +207,6 @@ const GenerateButtonComponent = () => {
       if (metadataOptions.autoSelectGenerated) {
         console.log(`🎯 Scheduling file selection at index ${index}:`, item.file.name);
         scheduleFileSelection(item.file);
-        lastAutoSelectedIndexRef.current = index;
       }
 
       return { success: true, result };
@@ -237,7 +230,6 @@ const GenerateButtonComponent = () => {
       if (metadataOptions.autoSelectGenerated) {
         console.log(`🎯 Scheduling file selection at index ${index} (error case):`, item.file.name);
         scheduleFileSelection(item.file);
-        lastAutoSelectedIndexRef.current = index;
       }
 
       return { success: false, error };
@@ -265,7 +257,7 @@ const GenerateButtonComponent = () => {
 
     for (let i = 0; i < items.length; i++) {
       // Check if cancellation was requested
-      if (signal?.aborted || cancelRequestedRef.current) {
+      if (signal?.aborted) {
         console.log('🛑 Generation cancelled by user');
         break;
       }
@@ -296,7 +288,7 @@ const GenerateButtonComponent = () => {
     // Process items in batches starting from the beginning
     for (let i = 0; i < items.length; i += effectiveWorkers) {
       // Check if cancellation was requested
-      if (signal?.aborted || cancelRequestedRef.current) {
+      if (signal?.aborted) {
         console.log('🛑 Parallel processing cancelled by user');
         break;
       }
@@ -308,7 +300,7 @@ const GenerateButtonComponent = () => {
       
       // Process batch concurrently
       const batchPromises = batch.map(async (item, batchOffset) => {
-        if (!signal?.aborted && !cancelRequestedRef.current) {
+        if (!signal?.aborted) {
           const itemIndex = i + batchOffset;
           return processSingleItem(item, itemIndex, items.length, provider, model, apiKey, useLocalModel, localModelName, localApiUrl, signal);
         }
@@ -349,7 +341,7 @@ const GenerateButtonComponent = () => {
     console.log('=== Generate Button Clicked ===');
     console.log('Files in context:', files.length);
     console.log('Thumbnails context:', thumbnails);
-    console.log('Thumbnails length:', thumbnails?.length);
+    console.log('Thumbnails length:', thumbnails?.size);
     console.log('Is generating thumbnails:', isGeneratingThumbnails);
 
     // Mark that user has attempted to generate metadata
@@ -365,19 +357,24 @@ const GenerateButtonComponent = () => {
       return;
     }
 
-    if (!thumbnails || thumbnails.length === 0) {
+    // Sort thumbnails by original file order
+    // This ensures we process files in same order they appear in the UI
+    const sortedItems = files
+      .map(file => {
+        const thumb = thumbnails.get(file);
+        return thumb?.status === 'ready' && thumb.thumbnailUrl
+          ? { file, thumbnailUrl: thumb.thumbnailUrl }
+          : undefined;
+      })
+      .filter((item): item is { file: File; thumbnailUrl: string } => item !== undefined);
+
+    if (sortedItems.length === 0) {
       // nothing to generate from
       console.error('❌ No thumbnails to generate metadata for');
       console.log('Thumbnails:', thumbnails);
       alert('No thumbnails found. Please upload images/videos first.');
       return;
     }
-
-    // Sort thumbnails by original file order
-    // This ensures we process files in same order they appear in the UI
-    const sortedItems = files
-      .map(file => thumbnails.find(item => item.file === file))
-      .filter((item): item is NonNullable<typeof item> => item !== undefined);
 
     console.log('📋 Original files order:', files.map(f => f.name));
     console.log('📋 Sorted thumbnails order:', sortedItems.map(item => item.file.name));
@@ -423,12 +420,20 @@ const GenerateButtonComponent = () => {
       return;
     }
 
+    // Enable mid-request cancellation via the Cancel button.
+    // Acquire the shared run lock so per-file Generate/Regenerate can't overlap.
+    const run = beginGeneration();
+    if (!run) {
+      alert('Already generating metadata...');
+      return;
+    }
+    const signal = run.signal;
+
     setGenerationProgress({
       isGenerating: true,
       currentIndex: 0,
       currentFileName: '',
       totalFiles: items.length,
-      cancelRequested: false,
     });
     console.log(`✓ Starting metadata generation for ${items.length} files...`);
     console.log(`⏱️ Request delay: ${api.requestDelay}ms`);
@@ -436,9 +441,6 @@ const GenerateButtonComponent = () => {
     if (api.useLocalModel && processingMode === 'parallel') {
       console.log('ℹ️ Local server note: LM Studio / Ollama queue requests server-side unless parallel slots (n_parallel) ≥ workers. Check Network tab for overlapping POSTs to confirm client parallelism.');
     }
-
-    // Enable mid-request cancellation via the Cancel button
-    const signal = beginGeneration();
 
     // Process items based on selected mode; always tear down generation state
     try {
@@ -448,16 +450,15 @@ const GenerateButtonComponent = () => {
         await processItemsSequential(items, provider, model, apiKey!, useLocalModel, localModelName, localApiUrl, signal);
       }
     } finally {
-      endGeneration();
+      endGeneration(run);
 
-      const wasCancelled = useUiStore.getState().generationProgress.cancelRequested;
+      const wasCancelled = signal.aborted;
       console.log(wasCancelled ? '🛑 Metadata generation cancelled!' : '✅ Metadata generation complete for all files!');
       setGenerationProgress({
         isGenerating: false,
         currentIndex: 0,
         currentFileName: '',
         totalFiles: 0,
-        cancelRequested: false,
       });
     }
   };

@@ -8,8 +8,11 @@ export const ProgressSection = () => {
   const thumbnails = useFileStore((state) => state.thumbnails);
   const generatedMetadata = useMetadataStore((state) => state.generatedMetadata);
 
-  // Calculate how many files have metadata generated
-  const totalFiles = thumbnails.length;
+  // Count files whose thumbnail is ready (files that can actually be generated).
+  let totalFiles = 0;
+  for (const state of thumbnails.values()) {
+    if (state.status === 'ready') totalFiles++;
+  }
 
   // Only count files whose metadata is actually complete (title, description
   // AND keywords) — a lone auto-generated Title (typical for .ai) is not

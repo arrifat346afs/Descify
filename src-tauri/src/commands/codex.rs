@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::Emitter;
 use url::Url;
 use uuid::Uuid;
@@ -150,20 +150,52 @@ pub async fn codex_sign_in() -> Result<CodexStatus, String> {
 
     let (callback_url, _) = tokio::sync::oneshot::channel::<String>();
     let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     std::thread::spawn(move || {
-        if let Ok((mut stream, _)) = listener.accept() {
-            let mut buffer = [0_u8; 8192];
-            let _ = stream.read(&mut buffer);
-            let request = String::from_utf8_lossy(&buffer);
-            if let Some(target) = request.lines().next().and_then(|line| line.split_whitespace().nth(1)) {
-                let parsed = Url::parse(&format!("http://localhost{target}"));
-                let _ = stream.write_all(callback_response("Authentication complete").as_bytes());
-                let _ = tx.send(parsed.map(|url| url.to_string()).unwrap_or_default());
+        let deadline = Instant::now() + Duration::from_secs(300);
+        loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut buffer = [0_u8; 8192];
+                    let read = stream.read(&mut buffer).unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buffer[..read]);
+                    let parsed = request
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .and_then(|target| Url::parse(&format!("http://localhost{target}")).ok());
+                    match parsed {
+                        Some(url) if url.path() == REDIRECT_PATH => {
+                            let _ = stream.write_all(callback_response("Authentication complete").as_bytes());
+                            let _ = tx.send(url.to_string());
+                            break;
+                        }
+                        Some(_) => {
+                            // Ignore unrelated requests (e.g. favicon probes).
+                            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+                        }
+                        None => {
+                            let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+                        }
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(_) => break,
             }
         }
         drop(callback_url);
     });
-    let callback = rx.await.map_err(|_| "ChatGPT sign-in callback was interrupted".to_string())?;
+    let callback = tokio::time::timeout(Duration::from_secs(300), rx)
+        .await
+        .map_err(|_| "ChatGPT sign-in timed out waiting for the browser callback".to_string())?
+        .map_err(|_| "ChatGPT sign-in callback was interrupted".to_string())?;
     let callback = Url::parse(&callback).map_err(|e| e.to_string())?;
     let params: std::collections::HashMap<_, _> = callback.query_pairs().into_owned().collect();
     if params.get("state").map(String::as_str) != Some(state.as_str()) { return Err("ChatGPT sign-in state validation failed".into()); }
@@ -209,6 +241,65 @@ pub async fn codex_models() -> Result<Vec<CodexModel>, String> {
 #[derive(Debug, Deserialize)]
 pub struct CodexGenerateRequest { pub model: String, pub prompt: String, pub image_data_url: String }
 
+/// Finds the next SSE event boundary (`\n\n` or `\r\n\r\n`) in a byte buffer,
+/// returning `(index, separator_len)`.
+fn find_sse_boundary(buffer: &[u8]) -> Option<(usize, usize)> {
+    let lf = buffer.windows(2).position(|w| w == b"\n\n").map(|i| (i, 2));
+    let crlf = buffer.windows(4).position(|w| w == b"\r\n\r\n").map(|i| (i, 4));
+    match (lf, crlf) {
+        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// Parses one SSE event block, appending deltas and tracking completion.
+fn handle_sse_event(
+    event: &str,
+    text: &mut String,
+    completed: &mut bool,
+    on_delta: &mut impl FnMut(&str),
+) -> Result<(), String> {
+    let data_lines: Vec<&str> = event
+        .lines()
+        .filter_map(|line| line.trim_end_matches('\r').strip_prefix("data:"))
+        .map(|data| data.strip_prefix(' ').unwrap_or(data))
+        .collect();
+    if data_lines.is_empty() {
+        return Ok(());
+    }
+    let data = data_lines.join("\n");
+    if data == "[DONE]" {
+        return Ok(());
+    }
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&data) else {
+        return Ok(());
+    };
+    match json.get("type").and_then(|v| v.as_str()) {
+        Some("response.output_text.delta") => {
+            if let Some(delta) = json.get("delta").and_then(|v| v.as_str()) {
+                text.push_str(delta);
+                on_delta(delta);
+            }
+        }
+        Some("response.completed") => *completed = true,
+        Some("response.failed") | Some("error") => {
+            let detail = json
+                .pointer("/response/error/message")
+                .or_else(|| json.pointer("/error/message"))
+                .or_else(|| json.get("message"))
+                .and_then(|v| v.as_str());
+            return Err(match detail {
+                Some(message) => format!("Codex response failed: {message}"),
+                None => "Codex response failed; your ChatGPT plan may be unavailable or out of allowance.".into(),
+            });
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 async fn refreshed_credentials(mut credentials: Credentials) -> Result<Credentials, String> {
     if credentials.expires_at > now() + 60 { return Ok(credentials); }
     let token: TokenResponse = Client::new().post(TOKEN_ENDPOINT)
@@ -229,11 +320,68 @@ pub async fn codex_generate(request: CodexGenerateRequest, app: tauri::AppHandle
     let response = Client::new().post(format!("{RESOURCE}/responses")).bearer_auth(credentials.access_token).json(&body).send().await.map_err(|e| e.to_string())?;
     if !response.status().is_success() { let status = response.status(); let detail = response.text().await.unwrap_or_default(); return Err(if status.as_u16() == 429 { "ChatGPT plan usage limit or rate limit reached. No API-key fallback was attempted.".into() } else { format!("Codex request failed ({status}): {detail}") }); }
     let mut stream = response.bytes_stream();
-    let mut buffer = String::new();
+    let mut buffer: Vec<u8> = Vec::new();
     let mut text = String::new();
     let mut completed = false;
-    while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await { buffer.push_str(&String::from_utf8_lossy(&chunk.map_err(|e| e.to_string())?)); while let Some(index) = buffer.find("\n\n") { let event = buffer[..index].to_string(); buffer.drain(..index + 2); if let Some(data) = event.lines().find_map(|line| line.strip_prefix("data: ")) { if data == "[DONE]" { continue; } if let Ok(json) = serde_json::from_str::<serde_json::Value>(data) { match json.get("type").and_then(|v| v.as_str()) { Some("response.output_text.delta") => if let Some(delta) = json.get("delta").and_then(|v| v.as_str()) { text.push_str(delta); let _ = app.emit("codex-delta", delta); }, Some("response.completed") => completed = true, Some("response.failed") => return Err("Codex response failed; your ChatGPT plan may be unavailable or out of allowance.".into()), _ => {} } } } } }
+    let mut on_delta = |delta: &str| {
+        let _ = app.emit("codex-delta", delta);
+    };
+    while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+        let chunk = chunk.map_err(|e| e.to_string())?;
+        buffer.extend_from_slice(&chunk);
+        while let Some((index, separator_len)) = find_sse_boundary(&buffer) {
+            let event = String::from_utf8_lossy(&buffer[..index]).into_owned();
+            buffer.drain(..index + separator_len);
+            handle_sse_event(&event, &mut text, &mut completed, &mut on_delta)?;
+        }
+    }
+    // Flush a trailing event that wasn't followed by a blank line.
+    if !buffer.is_empty() {
+        let trailing = String::from_utf8_lossy(&buffer);
+        handle_sse_event(&trailing, &mut text, &mut completed, &mut on_delta)?;
+    }
     if !completed { return Err("Codex stream ended before response.completed".into()); }
     if text.is_empty() { return Err("Codex returned an empty response".into()); }
     Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sse_framing_handles_crlf_utf8_and_error_events() {
+        let raw = b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"h\xc3\xa9\"}\r\n\r\ndata: {\"type\":\"response.completed\"}\n\n";
+        let mut rest: &[u8] = raw;
+        let mut text = String::new();
+        let mut completed = false;
+        let mut deltas: Vec<String> = Vec::new();
+        let mut on_delta = |d: &str| deltas.push(d.to_string());
+        while let Some((index, separator_len)) = find_sse_boundary(rest) {
+            let event = String::from_utf8_lossy(&rest[..index]).into_owned();
+            rest = &rest[index + separator_len..];
+            handle_sse_event(&event, &mut text, &mut completed, &mut on_delta).unwrap();
+        }
+        drop(on_delta);
+        assert_eq!(text, "hé");
+        assert_eq!(deltas, vec!["hé".to_string()]);
+        assert!(completed);
+        assert!(rest.is_empty());
+
+        let mut noop = |_: &str| {};
+        let failed = handle_sse_event(
+            "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"limit\"}}}",
+            &mut text,
+            &mut completed,
+            &mut noop,
+        );
+        assert_eq!(failed.unwrap_err(), "Codex response failed: limit");
+        let error = handle_sse_event(
+            "data: {\"type\":\"error\",\"error\":{\"message\":\"bad\"}}",
+            &mut text,
+            &mut completed,
+            &mut noop,
+        );
+        assert_eq!(error.unwrap_err(), "Codex response failed: bad");
+    }
 }
