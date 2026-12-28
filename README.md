@@ -24,7 +24,7 @@ Descify is a cross-platform desktop application that **generates titles, keyword
 
 It works with **cloud AI providers** (Gemini, OpenRouter) **and with fully local models** via [LM Studio](https://lmstudio.ai/) — so your images and prompts never have to leave your machine.
 
-![Screenshot](img/app.png)
+![Screenshot](img/Screenshot%20from%202026-03-21%2023-12-28.png)
 
 ## Features
 
